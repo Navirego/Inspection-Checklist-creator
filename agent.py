@@ -1,19 +1,21 @@
 """Agentic tool-calling loop for checklist document analysis.
 
 The agent uses tools to explore a markdown document, identify the checklist
-section, split it into items, and discover the schema — all through an
-iterative observe-and-adjust loop instead of blind one-shot prediction.
+section, split it into items, discover the schema, and identify logical
+sections — all through an iterative observe-and-adjust loop instead of
+blind one-shot prediction.
 
 Two-phase architecture:
   Phase 1 (this module): Tool-calling exploration loop
-  Phase 2 (pipeline.py):  Deterministic batch extraction
+  Phase 2 (pipeline.py):  Deterministic batch extraction + transformation
 
-The agent has 5 tools:
+The agent has 6 tools:
   - preview_lines: View a range of lines from the document
   - set_checklist_boundaries: Mark where the checklist starts/ends
   - try_split_pattern: Test a regex split pattern and see results
   - inspect_items: View full content of specific items
   - set_schema: Define the field schema for items
+  - identify_sections: Group items into logical sections
 
 The agent iterates until it completes all required steps or hits the
 max iteration limit.
@@ -37,6 +39,8 @@ MAX_ITEMS_SHOWN = 15     # Max items previewed in try_split_pattern
 MIN_ITEMS_REQUIRED = 2    # Minimum items needed for valid split
 MAX_FIELD_NAME_LENGTH = 100
 MAX_FIELD_DESC_LENGTH = 500
+MAX_SECTION_TITLE_LENGTH = 200
+MAX_SECTIONS = 50  # Maximum number of sections allowed
 
 
 class AgentError(Exception):
@@ -209,6 +213,50 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "identify_sections",
+            "description": (
+                "Identify logical section groupings in the checklist items. "
+                "After splitting items, use this to group them into sections "
+                "based on headings, categories, or logical divisions. "
+                "Each section needs an ID, title, and the item index range it covers."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sections": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "sectionId": {
+                                    "type": "string",
+                                    "description": "Unique section identifier (e.g., '1', '2', 'section_a')",
+                                },
+                                "title": {
+                                    "type": "string",
+                                    "description": "Human-readable section title",
+                                },
+                                "startItemIndex": {
+                                    "type": "integer",
+                                    "description": "0-based index of first item in this section",
+                                },
+                                "endItemIndex": {
+                                    "type": "integer",
+                                    "description": "0-based index of last item in this section (inclusive)",
+                                },
+                            },
+                            "required": ["sectionId", "title", "startItemIndex", "endItemIndex"],
+                        },
+                        "description": "List of section definitions covering all items",
+                    },
+                },
+                "required": ["sections"],
+            },
+        },
+    },
 ]
 
 
@@ -222,7 +270,8 @@ document that has been converted to markdown, identify its structure, \
 and prepare it for structured data extraction.
 
 You have tools to explore the document, identify the checklist section, \
-split it into individual items, and define a schema for the items.
+split it into individual items, define a schema for the items, and \
+optionally group items into logical sections.
 
 **Your workflow:**
 1. Use `preview_lines` to scan different regions of the document and \
@@ -236,6 +285,8 @@ many items, try a different one. You can call this multiple times.
 item contains a complete, self-contained checklist entry.
 5. Use `set_schema` to define the fields present in each checklist item \
 (e.g., item_number, question, status, remarks).
+6. OPTIONALLY use `identify_sections` to group items into logical sections \
+if the checklist has clear section headings or categories.
 
 **Important guidelines:**
 - Start by previewing the beginning (lines 1-50), middle, and end of \
@@ -250,7 +301,93 @@ try a different delimiter or structure.
 - Be thorough with schema discovery — capture every distinct piece of \
 information (IDs, questions, statuses, remarks, references, etc.).
 - You MUST call set_checklist_boundaries, try_split_pattern (with a \
-pattern that produces multiple items), and set_schema before finishing.\
+pattern that produces multiple items), and set_schema before finishing.
+
+**Schema field format:**
+When calling `set_schema`, provide rich metadata for each field. Basic format:
+  {"name": "field_name", "description": "...", "field_type": "string"}
+
+You can also include OPTIONAL rich metadata keys:
+  - "label": Human-readable display name (e.g., "Report Number")
+  - "fieldType": UI input type (see examples below)
+  - "required": Boolean indicating if field is mandatory
+  - "placeholder": Hint text for text/textarea fields
+  - "options": Array of {label, value} for select/radio/multiselect/checkboxGroup fields
+  - "accept": Array of MIME types for file fields
+  - "multiple": Boolean for multi-file fields
+
+**Field type examples:**
+
+Text input:
+  {"name": "report_number", "description": "Unique report identifier", \
+"field_type": "string", "label": "Report Number", "fieldType": "text", \
+"required": true}
+
+Long text (textarea):
+  {"name": "remarks", "description": "Additional observations", \
+"field_type": "string", "label": "Remarks", "fieldType": "textarea", \
+"required": false}
+
+Number:
+  {"name": "temperature", "description": "Temperature reading in Celsius", \
+"field_type": "number", "label": "Temperature (°C)", "fieldType": "number", \
+"required": false}
+
+Date:
+  {"name": "survey_date", "description": "Date of survey", \
+"field_type": "string", "label": "Survey Date", "fieldType": "date", \
+"required": true}
+
+Datetime:
+  {"name": "survey_start", "description": "Start time of survey", \
+"field_type": "string", "label": "Survey Start (Local Time)", \
+"fieldType": "datetime", "required": true}
+
+Select dropdown:
+  {"name": "status", "description": "Inspection status", \
+"field_type": "string", "label": "Status", "fieldType": "select", \
+"required": true, "options": [{"label": "Pass", "value": "pass"}, \
+{"label": "Fail", "value": "fail"}, {"label": "N/A", "value": "na"}]}
+
+Radio buttons:
+  {"name": "calibrated", "description": "Equipment calibrated?", \
+"field_type": "string", "label": "Calibration Status", "fieldType": "radio", \
+"required": false, "options": [{"label": "Yes", "value": "yes"}, \
+{"label": "No", "value": "no"}]}
+
+Checkbox:
+  {"name": "confirmed", "description": "Confirmation checkbox", \
+"field_type": "boolean", "label": "Confirmed", "fieldType": "checkbox", \
+"required": false}
+
+File upload:
+  {"name": "photos", "description": "Supporting photos", \
+"field_type": "list", "label": "Upload Photos", "fieldType": "file", \
+"required": false, "accept": ["image/png", "image/jpeg"], "multiple": true}
+
+Multiselect dropdown (multiple selections allowed):
+  {"name": "certificates", "description": "Available certificates", \
+"field_type": "list", "label": "Available Certificates", "fieldType": "multiselect", \
+"required": false, "options": [{"label": "Class Certificate", "value": "class_cert"}, \
+{"label": "P&I Certificate", "value": "pi_cert"}, {"label": "Load Line", "value": "load_line"}], \
+"value": []}
+
+Checkbox group (multiple checkboxes):
+  {"name": "safety_equipment", "description": "Safety equipment available", \
+"field_type": "list", "label": "Safety Equipment Available", "fieldType": "checkboxGroup", \
+"required": false, "options": [{"label": "Life Jackets", "value": "life_jackets"}, \
+{"label": "Fire Extinguishers", "value": "fire_extinguishers"}, \
+{"label": "Emergency Flares", "value": "emergency_flares"}], "value": []}
+
+Text with placeholder:
+  {"name": "inspector_name", "description": "Full name of inspector", \
+"field_type": "string", "label": "Inspector Name", "fieldType": "text", \
+"required": true, "placeholder": "Enter full name", "value": ""}
+
+**Note:** Not all fields will have rich metadata — basic fields with just \
+name/description/field_type are perfectly valid. Only include rich metadata \
+when you observe clear patterns in the checklist (dropdowns, dates, file \
+references, etc.).\
 """
 
 
@@ -299,6 +436,7 @@ class ChecklistToolExecutor:
         self.checklist_md: Optional[str] = None
         self.items: Optional[List[str]] = None
         self.schema_fields: Optional[List[Dict[str, str]]] = None
+        self.sections: Optional[List[Dict[str, Any]]] = None
 
         logger.debug(
             "ChecklistToolExecutor initialized: %d lines, %d chars",
@@ -327,6 +465,7 @@ class ChecklistToolExecutor:
             "try_split_pattern": self._try_split_pattern,
             "inspect_items": self._inspect_items,
             "set_schema": self._set_schema,
+            "identify_sections": self._identify_sections,
         }
 
         handler = dispatch.get(tool_name)
@@ -556,11 +695,13 @@ class ChecklistToolExecutor:
             "inspected": results,
         }
 
-    def _set_schema(self, fields: List[Dict[str, str]]) -> Dict[str, Any]:
-        """Store the schema field definitions.
+    def _set_schema(self, fields: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Store the schema field definitions with optional rich metadata.
 
         Args:
-            fields: List of field dicts with 'name', 'description', 'field_type' keys.
+            fields: List of field dicts with required keys 'name', 'description',
+                'field_type', and optional rich metadata keys: 'label', 'fieldType',
+                'required', 'placeholder', 'options', 'accept', 'multiple'.
 
         Returns:
             Dict with success status and field summary.
@@ -579,15 +720,15 @@ class ChecklistToolExecutor:
                     "error": f"Field {i} is not a dict: {type(field).__name__}",
                 }
 
-            required = {"name", "description", "field_type"}
-            missing = required - set(field.keys())
+            required_keys = {"name", "description", "field_type"}
+            missing = required_keys - set(field.keys())
             if missing:
                 return {
                     "success": False,
-                    "error": f"Field {i} missing keys: {missing}",
+                    "error": f"Field {i} missing required keys: {missing}",
                 }
 
-            # Validate field values
+            # Validate required field values
             name = field["name"]
             if not name or len(name) > MAX_FIELD_NAME_LENGTH:
                 return {
@@ -619,15 +760,252 @@ class ChecklistToolExecutor:
                     ),
                 }
 
+            # Validate optional rich metadata keys (if present)
+            if "label" in field:
+                label = field["label"]
+                if not isinstance(label, str) or len(label) > MAX_FIELD_NAME_LENGTH:
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Field {i} has invalid 'label': "
+                            f"must be string with ≤{MAX_FIELD_NAME_LENGTH} chars"
+                        ),
+                    }
+
+            if "fieldType" in field:
+                ui_type = field["fieldType"]
+                allowed_ui_types = {
+                    "text", "textarea", "number", "date", "datetime",
+                    "select", "multiselect", "radio", "checkbox", "checkboxGroup", "file"
+                }
+                if ui_type not in allowed_ui_types:
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Field {i} has invalid 'fieldType' '{ui_type}'. "
+                            f"Must be one of: {allowed_ui_types}"
+                        ),
+                    }
+
+            if "placeholder" in field:
+                placeholder = field["placeholder"]
+                if not isinstance(placeholder, str):
+                    return {
+                        "success": False,
+                        "error": f"Field {i} 'placeholder' must be string, got {type(placeholder).__name__}",
+                    }
+                if len(placeholder) > 200:
+                    return {
+                        "success": False,
+                        "error": f"Field {i} 'placeholder' too long: {len(placeholder)} chars, max 200",
+                    }
+
+            if "required" in field:
+                if not isinstance(field["required"], bool):
+                    return {
+                        "success": False,
+                        "error": f"Field {i} 'required' must be boolean, got {type(field['required']).__name__}",
+                    }
+
+            if "options" in field:
+                options = field["options"]
+                if not isinstance(options, list):
+                    return {
+                        "success": False,
+                        "error": f"Field {i} 'options' must be array, got {type(options).__name__}",
+                    }
+                for j, opt in enumerate(options):
+                    if not isinstance(opt, dict) or "label" not in opt or "value" not in opt:
+                        return {
+                            "success": False,
+                            "error": (
+                                f"Field {i} option {j} must be dict with 'label' and 'value' keys"
+                            ),
+                        }
+
+            if "accept" in field:
+                accept = field["accept"]
+                if not isinstance(accept, list):
+                    return {
+                        "success": False,
+                        "error": f"Field {i} 'accept' must be array, got {type(accept).__name__}",
+                    }
+
+            if "multiple" in field:
+                if not isinstance(field["multiple"], bool):
+                    return {
+                        "success": False,
+                        "error": f"Field {i} 'multiple' must be boolean, got {type(field['multiple']).__name__}",
+                    }
+
         self.schema_fields = fields
         field_names = [f["name"] for f in fields]
 
-        logger.debug("Schema set with %d fields: %s", len(fields), field_names)
+        # Count how many fields have rich metadata
+        rich_fields = sum(
+            1 for f in fields
+            if any(k in f for k in ["label", "fieldType", "required", "placeholder", "options", "accept", "multiple"])
+        )
+
+        logger.debug(
+            "Schema set with %d fields: %s (%d with rich metadata)",
+            len(fields),
+            field_names,
+            rich_fields,
+        )
 
         return {
             "success": True,
             "field_count": len(fields),
             "field_names": field_names,
+            "rich_metadata_count": rich_fields,
+        }
+
+    def _identify_sections(self, sections: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Store section definitions that group items logically.
+
+        Args:
+            sections: List of section dicts with 'sectionId', 'title',
+                'startItemIndex', 'endItemIndex' keys.
+
+        Returns:
+            Dict with success status and section summary.
+        """
+        if not self.items:
+            return {
+                "success": False,
+                "error": "No items available. Call try_split_pattern first.",
+            }
+
+        if not sections:
+            return {
+                "success": False,
+                "error": "No sections provided. Must define at least one section.",
+            }
+
+        if len(sections) > MAX_SECTIONS:
+            return {
+                "success": False,
+                "error": f"Too many sections ({len(sections)}). Max {MAX_SECTIONS} sections allowed.",
+            }
+
+        # Validate each section
+        total_items = len(self.items)
+        used_items = set()
+
+        for i, section in enumerate(sections):
+            if not isinstance(section, dict):
+                return {
+                    "success": False,
+                    "error": f"Section {i} is not a dict: {type(section).__name__}",
+                }
+
+            required = {"sectionId", "title", "startItemIndex", "endItemIndex"}
+            missing = required - set(section.keys())
+            if missing:
+                return {
+                    "success": False,
+                    "error": f"Section {i} missing keys: {missing}",
+                }
+
+            # Validate section values
+            section_id = section["sectionId"]
+            if not section_id or not isinstance(section_id, str):
+                return {
+                    "success": False,
+                    "error": f"Section {i} has invalid sectionId: must be non-empty string",
+                }
+
+            title = section["title"]
+            if not title or not isinstance(title, str):
+                return {
+                    "success": False,
+                    "error": f"Section {i} has invalid title: must be non-empty string",
+                }
+
+            if len(title) > MAX_SECTION_TITLE_LENGTH:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Section {i} title too long: "
+                        f"{len(title)} chars, max {MAX_SECTION_TITLE_LENGTH}"
+                    ),
+                }
+
+            start_idx = section["startItemIndex"]
+            end_idx = section["endItemIndex"]
+
+            if not isinstance(start_idx, int) or not isinstance(end_idx, int):
+                return {
+                    "success": False,
+                    "error": f"Section {i} has non-integer indices: start={start_idx}, end={end_idx}",
+                }
+
+            if start_idx < 0 or start_idx >= total_items:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Section {i} startItemIndex {start_idx} out of range. "
+                        f"Valid range: 0-{total_items - 1}"
+                    ),
+                }
+
+            if end_idx < 0 or end_idx >= total_items:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Section {i} endItemIndex {end_idx} out of range. "
+                        f"Valid range: 0-{total_items - 1}"
+                    ),
+                }
+
+            if start_idx > end_idx:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Section {i} has startItemIndex ({start_idx}) > "
+                        f"endItemIndex ({end_idx})"
+                    ),
+                }
+
+            # Track item coverage
+            for item_idx in range(start_idx, end_idx + 1):
+                if item_idx in used_items:
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Section {i} overlaps: item {item_idx} already "
+                            f"assigned to another section"
+                        ),
+                    }
+                used_items.add(item_idx)
+
+        # Check if all items are covered
+        if len(used_items) < total_items:
+            missing = set(range(total_items)) - used_items
+            missing_list = sorted(list(missing))[:10]  # Show first 10
+            return {
+                "success": False,
+                "error": (
+                    f"Not all items are covered by sections. "
+                    f"Missing items: {missing_list}"
+                    + (f" ... and {len(missing) - 10} more" if len(missing) > 10 else "")
+                ),
+            }
+
+        self.sections = sections
+        section_summary = [
+            f"  [{s['sectionId']}] {s['title']} (items {s['startItemIndex']}-{s['endItemIndex']})"
+            for s in sections
+        ]
+
+        logger.debug("Sections identified: %d sections covering %d items", len(sections), total_items)
+
+        return {
+            "success": True,
+            "section_count": len(sections),
+            "total_items_covered": total_items,
+            "sections_summary": "\n".join(section_summary),
         }
 
 

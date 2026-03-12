@@ -1,16 +1,18 @@
 """Streamlit web application for checklist extraction from PDF documents.
 
-This app provides a user-friendly interface for the 3-step checklist
+This app provides a user-friendly interface for the 4-step checklist
 extraction pipeline:
   1. PDF → Markdown conversion
   2. Agentic document structure discovery
   3. Batch structured data extraction
+  4. Hierarchical transformation into section-based structure
 
 Features:
 - File upload with drag-and-drop
 - Configurable batch size and image context
 - Real-time progress display with agent tool calls
-- Multiple result views (JSON, Agent Log, Markdown, Items)
+- Multiple result views (JSON, Sections, Agent Log, Markdown, Items)
+- Hierarchical output with metadata and sectioned items
 - Error handling with full traceback display
 """
 
@@ -75,6 +77,9 @@ def _summarize_args(name: str, args: Dict[str, Any]) -> str:
         fields = args.get("fields", [])
         names = [f.get("name", "?") for f in fields]
         return f"{len(names)} fields: {', '.join(names)}"
+    if name == "identify_sections":
+        sections = args.get("sections", [])
+        return f"{len(sections)} sections"
     return json.dumps(args)
 
 
@@ -107,15 +112,21 @@ def _summarize_result(name: str, result_json: Dict[str, Any]) -> str:
     if name == "inspect_items":
         return f"{len(result_json.get('inspected', {}))} items shown"
     if name == "set_schema":
-        return f"{result_json.get('field_count', '?')} fields"
+        rich_count = result_json.get('rich_metadata_count', 0)
+        field_count = result_json.get('field_count', '?')
+        if rich_count > 0:
+            return f"{field_count} fields ({rich_count} with rich metadata)"
+        return f"{field_count} fields"
+    if name == "identify_sections":
+        return f"{result_json.get('section_count', '?')} sections covering {result_json.get('total_items_covered', '?')} items"
     return "ok"
 
 
 def _reset_session_state():
     """Reset all session state keys for a new processing run."""
     for key in [
-        "result", "markdown", "checklist_md", "checklist_items",
-        "schema_info", "agent_log", "error", "traceback",
+        "result", "flat_result", "markdown", "checklist_md", "checklist_items",
+        "schema_info", "sections_info", "agent_log", "error", "traceback",
     ]:
         st.session_state[key] = None
 
@@ -125,8 +136,8 @@ def _reset_session_state():
 # ──────────────────────────────────────────────────────────────────────
 
 for key in [
-    "result", "markdown", "checklist_md", "checklist_items",
-    "schema_info", "agent_log", "error", "traceback",
+    "result", "flat_result", "markdown", "checklist_md", "checklist_items",
+    "schema_info", "sections_info", "agent_log", "error", "traceback",
 ]:
     if key not in st.session_state:
         st.session_state[key] = None
@@ -246,11 +257,17 @@ if uploaded_file:
                         "fields": [f["name"] for f in executor.schema_fields],
                         "details": executor.schema_fields,
                     }
+                    st.session_state["sections_info"] = executor.sections
                     st.session_state["agent_log"] = agent_log
+
+                    sections_msg = ""
+                    if executor.sections:
+                        sections_msg = f", **{len(executor.sections)}** sections"
 
                     st.write(
                         f"Agent complete — **{len(executor.items)}** items, "
-                        f"**{len(executor.schema_fields)}** schema fields: "
+                        f"**{len(executor.schema_fields)}** schema fields"
+                        f"{sections_msg}: "
                         f"`{', '.join(f['name'] for f in executor.schema_fields)}`"
                     )
                 except Exception as e:
@@ -260,19 +277,38 @@ if uploaded_file:
                 # Step 3 — Batch extraction
                 n = len(executor.items)
                 st.write(
-                    f"**Step 3/3:** Extracting data from {n} items "
+                    f"**Step 3/4:** Extracting data from {n} items "
                     f"(batches of {batch_size})..."
                 )
                 try:
-                    st.session_state["result"] = pipeline.step3_extract_all(
+                    flat_result = pipeline.step3_extract_all(
                         executor.items, executor.schema_fields
                     )
+                    st.session_state["flat_result"] = flat_result
                     st.write(
-                        f"Extracted **{st.session_state['result']['total_items']}** items"
+                        f"Extracted **{flat_result['total_items']}** items"
                     )
                 except Exception as e:
                     logger.error("Step 3 failed: %s", e)
                     raise PipelineError(f"Data extraction failed: {e}") from e
+
+                # Step 4 — Hierarchical transformation
+                st.write("**Step 4/4:** Transforming to hierarchical structure...")
+                try:
+                    st.session_state["result"] = pipeline.step4_transform_to_hierarchy(
+                        flat_result,
+                        sections=executor.sections,
+                        checklist_name=uploaded_file.name.replace(".pdf", ""),
+                        checklist_type="Extracted Checklist",
+                    )
+                    meta = st.session_state["result"]["checklistMeta"]
+                    st.write(
+                        f"Transformed — **{meta['totalSections']}** sections, "
+                        f"**{meta['totalItems']}** items"
+                    )
+                except Exception as e:
+                    logger.error("Step 4 failed: %s", e)
+                    raise PipelineError(f"Hierarchical transformation failed: {e}") from e
 
                 status.update(label="Processing complete!", state="complete")
 
@@ -301,8 +337,8 @@ if st.session_state.get("error"):
             st.code(st.session_state["traceback"], language="python")
 
 if st.session_state.get("result"):
-    tab_json, tab_agent, tab_md, tab_checklist, tab_items = st.tabs(
-        ["JSON Result", "Agent Log", "Full Markdown", "Checklist Section", "Individual Items"]
+    tab_json, tab_sections, tab_agent, tab_md, tab_checklist, tab_flat = st.tabs(
+        ["JSON Result", "Sections View", "Agent Log", "Full Markdown", "Checklist Section", "Flat Items"]
     )
 
     with tab_json:
@@ -313,6 +349,42 @@ if st.session_state.get("result"):
             mime="application/json",
         )
         st.json(st.session_state["result"])
+
+    with tab_sections:
+        result = st.session_state["result"]
+        meta = result["checklistMeta"]
+        sections = result["sections"]
+
+        # Display metadata
+        st.subheader("Checklist Metadata")
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.metric("Total Sections", meta["totalSections"])
+        with col2:
+            st.metric("Total Items", meta["totalItems"])
+        with col3:
+            st.metric("Version", meta["version"])
+
+        st.write(f"**Name:** {meta['name']}")
+        st.write(f"**Type:** {meta['type']}")
+        st.write(f"**ID:** `{meta['checklistId']}`")
+
+        st.divider()
+
+        # Display sections
+        st.subheader("Sections & Items")
+        for section in sections:
+            with st.expander(
+                f"📋 Section {section['sectionId']}: {section['title']} "
+                f"({len(section['items'])} items)",
+                expanded=False
+            ):
+                for item in section["items"]:
+                    st.markdown(f"**{item['itemId']}** (order: {item['order']})")
+                    # Display all fields in the item
+                    item_display = {k: v for k, v in item.items() if k not in ["itemId", "order"]}
+                    st.json(item_display)
+                    st.divider()
 
     with tab_agent:
         log = st.session_state.get("agent_log") or []
@@ -340,9 +412,10 @@ if st.session_state.get("result"):
             disabled=True,
         )
 
-    with tab_items:
-        cl_items = st.session_state.get("checklist_items", [])
-        st.write(f"**{len(cl_items)} items found**")
-        for i, item in enumerate(cl_items):
-            with st.expander(f"Item {i + 1}"):
-                st.markdown(item)
+    with tab_flat:
+        flat = st.session_state.get("flat_result")
+        if flat:
+            st.write(f"**{flat['total_items']} items** (before hierarchical transformation)")
+            st.json(flat)
+        else:
+            st.info("Flat result not available (may be using older session data)")

@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "azure-ai-documentintelligence>=1.0.0b1",
-    "markitdown[az-doc-intel]>=0.1.0",
+    "markitdown[az-doc-intel,pdf]>=0.1.0",
     "openai>=1.12.0",
     "pydantic>=2.0.0",
     "pymupdf>=1.27.1",
