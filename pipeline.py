@@ -1,15 +1,19 @@
 """Checklist extraction pipeline — 4-step architecture.
 
-This module orchestrates the end-to-end checklist extraction process:
+This module orchestrates the end-to-end checklist extraction process.
+
+IMPORTANT CONCEPT: This creates FORM TEMPLATES, not data extraction!
+Each checklist item becomes a form field definition (label, fieldType, required),
+not a data record. Output values are always empty/default.
 
 Steps:
     1. PDF → Markdown  (MarkItDown + Azure Document Intelligence)
     2. Agentic exploration  (tool-calling loop discovers boundaries,
        split pattern, schema, and optional sections)
-    3. Batch extraction  (deterministic LLM calls extract structured
-       data using the agent's discovered items + schema)
-    4. Hierarchical transformation  (restructure flat data into
-       section-based hierarchy with metadata)
+    3. Field metadata extraction  (LLM identifies field types: text, select,
+       checkbox, etc. - NOT data values!)
+    4. Hierarchical transformation  (restructure into section-based template
+       with only UI-facing keys)
 
 The pipeline is designed to handle PDF checklists of any structure
 by using an adaptive agent in step 2 instead of hardcoded heuristics.
@@ -18,12 +22,15 @@ Example usage:
     >>> pipeline = ChecklistPipeline()
     >>> markdown = pipeline.step1_convert_pdf("checklist.pdf")
     >>> executor = pipeline.step2_agent_explore(markdown, images=[...])
-    >>> flat_result = pipeline.step3_extract_all(executor.items, executor.schema_fields)
-    >>> hierarchical = pipeline.step4_transform_to_hierarchy(
-    ...     flat_result, sections=executor.sections
+    >>> field_defs = pipeline.step3_extract_all(executor.items, executor.schema_fields)
+    >>> template = pipeline.step4_transform_to_hierarchy(
+    ...     field_defs, sections=executor.sections,
+    ...     checklist_name="Safety Inspection"
     ... )
-    >>> print(hierarchical["checklistMeta"]["totalItems"])
-    47
+    >>> # Output is a form template with empty values:
+    >>> template["sections"][0]["items"][0]
+    {'itemId': '1.1', 'label': 'Inspector Name', 'fieldType': 'text',
+     'required': True, 'placeholder': 'Enter full name', 'value': '', 'order': 1}
 """
 
 import logging
@@ -56,14 +63,18 @@ class ExtractionError(PipelineError):
 
 
 class ChecklistPipeline:
-    """Extract structured checklist data from PDF documents.
+    """Create form templates from PDF checklist documents.
+
+    CRITICAL: This pipeline creates FORM TEMPLATES, not data extraction!
+    Output contains field definitions (label, fieldType, required) with
+    empty/default values, ready for frontend form rendering.
 
     This pipeline uses a 4-step approach:
     1. Convert PDF to markdown using MarkItDown + Azure Document Intelligence
     2. Run an agentic loop to discover document structure (boundaries, items,
        schema, and optional sections)
-    3. Extract structured data in batches using the discovered schema
-    4. Transform flat data into hierarchical section-based structure
+    3. Extract field metadata (fieldType identification, not data extraction!)
+    4. Transform into hierarchical section-based template with only UI keys
 
     Attributes:
         llm: LLMClient instance for API calls.
@@ -81,16 +92,18 @@ class ChecklistPipeline:
         >>> images = extract_page_images("checklist.pdf", num_pages=3)
         >>> executor = pipeline.step2_agent_explore(markdown, images=images)
         >>>
-        >>> # Step 3: Batch extraction
-        >>> flat_result = pipeline.step3_extract_all(executor.items, executor.schema_fields)
+        >>> # Step 3: Extract field metadata (not data!)
+        >>> field_defs = pipeline.step3_extract_all(executor.items, executor.schema_fields)
         >>>
-        >>> # Step 4: Hierarchical transformation
-        >>> result = pipeline.step4_transform_to_hierarchy(
-        ...     flat_result, sections=executor.sections,
+        >>> # Step 4: Transform to hierarchical template
+        >>> template = pipeline.step4_transform_to_hierarchy(
+        ...     field_defs, sections=executor.sections,
         ...     checklist_name="Safety Checklist"
         ... )
-        >>> print(f"Extracted {result['checklistMeta']['totalItems']} items "
-        ...       f"in {result['checklistMeta']['totalSections']} sections")
+        >>> print(f"Created template with {template['checklistMeta']['totalItems']} fields "
+        ...       f"in {template['checklistMeta']['totalSections']} sections")
+        >>> # Each field has empty/default values:
+        >>> template['sections'][0]['items'][0]['value']  # '' or null or [] or false
     """
 
     BATCH_SIZE = DEFAULT_BATCH_SIZE
@@ -232,21 +245,34 @@ class ChecklistPipeline:
         items: List[str],
         schema_fields: List[Dict[str, str]],
     ) -> Dict[str, Any]:
-        """Extract structured data from all items using the discovered schema.
+        """Extract field metadata (not data!) from all items to create form template.
+
+        IMPORTANT: This extracts FIELD DEFINITIONS, not field values. Each item
+        becomes a form field specification (label, fieldType, required, etc.),
+        not a data record.
 
         Processes items in batches to avoid token limits and enable progress
-        tracking. Each batch is sent to the LLM for structured extraction.
+        tracking. Each batch is sent to the LLM for field metadata extraction.
 
         Args:
-            items: List of individual checklist item texts.
+            items: List of individual checklist item texts (each describes a field).
             schema_fields: List of field dicts with 'name', 'description',
-                'field_type' keys (from agent's set_schema call).
+                'field_type' keys (from agent's set_schema call) - guides extraction.
 
         Returns:
             Dict with 'schema', 'items', and 'total_items' keys:
                 {
                     "schema": {"fields": [...]},
-                    "items": [{field: value, ...}, ...],
+                    "items": [
+                        {
+                            "label": "Inspector Name",
+                            "fieldType": "text",
+                            "required": true,
+                            "placeholder": "Enter full name",
+                            "value": ""
+                        },
+                        ...
+                    ],
                     "total_items": 47
                 }
 
@@ -343,26 +369,54 @@ class ChecklistPipeline:
         fields_desc: str,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        """Extract structured data from a batch of checklist items."""
+        """Extract field metadata from a batch of checklist items.
+
+        CRITICAL: This extracts FORM FIELD DEFINITIONS, not data values!
+        Each item describes what kind of form field it is (text input,
+        dropdown, checkbox, etc.), not what data is entered into it.
+        """
         batch_text = "\n\n--- ITEM SEPARATOR ---\n\n".join(
             f"[Item {offset + i + 1}]\n{item}" for i, item in enumerate(items)
         )
 
         system_prompt = (
-            "You are a data extraction expert. Extract structured data from "
-            "the checklist items below.\n\n"
-            f"Schema fields:\n{fields_desc}\n\n"
-            "Rules:\n"
-            f'- Return a JSON object with key "items" containing an array of objects\n'
-            "- Each object must have exactly the fields listed above\n"
-            f"- Extract data for ALL {len(items)} items provided\n"
-            "- Use null for fields that are missing or not applicable\n"
-            "- Preserve original text as closely as possible\n"
-            "- For boolean fields, interpret yes/no/NA/pass/fail appropriately\n"
-            "- For list fields, return an array of strings\n"
+            "You are a form field identification expert. Your task is to analyze "
+            "checklist items and identify what TYPE of form field each one represents.\n\n"
+            "IMPORTANT: You are NOT extracting data values. You are identifying the "
+            "STRUCTURE of form fields to create a checklist template.\n\n"
+            "For each checklist item, determine:\n"
+            "1. **label**: The question/prompt being asked (e.g., 'Inspector Name', 'IMO Number')\n"
+            "2. **fieldType**: UI component type (must be one of: text, textarea, number, date, "
+            "datetime, select, multiselect, radio, checkbox, checkboxGroup, file)\n"
+            "3. **required**: Is it mandatory? (look for markers like *, 'required', 'mandatory')\n"
+            "4. **placeholder**: Hint text if any (e.g., 'Enter full name')\n"
+            "5. **options**: For select/radio/multiselect/checkboxGroup - list of choices as "
+            "[{\"label\": \"...\", \"value\": \"...\"}]\n"
+            "6. **accept**: For file uploads - MIME types like [\"image/png\", \"application/pdf\"]\n"
+            "7. **multiple**: For file uploads - whether multiple files are allowed\n"
+            "8. **value**: ALWAYS use default empty values:\n"
+            "   - text/textarea: \"\" (empty string)\n"
+            "   - number/select/radio/date/datetime: null\n"
+            "   - checkbox: false\n"
+            "   - multiselect/checkboxGroup/file: [] (empty array)\n\n"
+            "Field type identification guide:\n"
+            "- **text**: Short text input (name, ID, short answer)\n"
+            "- **textarea**: Long text input (remarks, observations, descriptions)\n"
+            "- **number**: Numeric input (counts, measurements, IMO numbers)\n"
+            "- **date**: Date picker (survey date, inspection date)\n"
+            "- **datetime**: Date + time picker (start time, end time)\n"
+            "- **select**: Single choice dropdown (status, type, category)\n"
+            "- **multiselect**: Multiple choice dropdown (certificates, features)\n"
+            "- **radio**: Single choice buttons (yes/no, good/average/poor)\n"
+            "- **checkbox**: Single yes/no checkbox (confirmed, evidence required)\n"
+            "- **checkboxGroup**: Multiple checkboxes (safety equipment, available items)\n"
+            "- **file**: File upload (photos, documents, certificates)\n\n"
+            f"Process ALL {len(items)} items and return a JSON object with key \"items\" "
+            "containing an array of field metadata objects.\n"
         )
+
         user_prompt = (
-            f"Extract data from these {len(items)} checklist items:\n\n{batch_text}"
+            f"Identify the form field types for these {len(items)} checklist items:\n\n{batch_text}"
         )
 
         result = self.llm.json_call(system_prompt, user_prompt)
@@ -495,25 +549,52 @@ class ChecklistPipeline:
                 # Generate itemId (e.g., "1.1", "1.2", etc.)
                 item_id = f"{section_id}.{item_order}"
 
-                # Build rich item structure
+                # Build UI-facing item structure (strip internal keys)
+                # Only include keys that are part of the frontend schema
+                UI_KEYS = {
+                    "label", "fieldType", "required", "placeholder",
+                    "options", "accept", "multiple", "value"
+                }
+
                 rich_item = {
                     "itemId": item_id,
                     "order": item_order,
                 }
 
-                # Merge extracted data
-                rich_item.update(extracted_item)
+                # Merge only UI-facing keys from extracted metadata
+                for key, value in extracted_item.items():
+                    if key in UI_KEYS:
+                        rich_item[key] = value
 
-                # Add default 'value' key if not present (for form initialization)
-                # Set appropriate default based on fieldType
+                # Ensure required UI keys exist
+                if "label" not in rich_item:
+                    logger.warning(
+                        "Item %s missing 'label', using fallback",
+                        item_id
+                    )
+                    rich_item["label"] = f"Field {item_id}"
+
+                if "fieldType" not in rich_item:
+                    logger.warning(
+                        "Item %s missing 'fieldType', defaulting to 'text'",
+                        item_id
+                    )
+                    rich_item["fieldType"] = "text"
+
+                if "required" not in rich_item:
+                    rich_item["required"] = False
+
+                # Ensure 'value' key is present with correct default
                 if "value" not in rich_item:
                     field_type = rich_item.get("fieldType", "text")
                     if field_type in ["multiselect", "checkboxGroup", "file"]:
                         rich_item["value"] = []  # Array types
                     elif field_type == "checkbox":
                         rich_item["value"] = False  # Boolean
+                    elif field_type in ["text", "textarea"]:
+                        rich_item["value"] = ""  # Empty string for text fields
                     else:
-                        rich_item["value"] = None  # Scalar types (text, number, date, select, radio, etc.)
+                        rich_item["value"] = None  # Null for number, date, select, radio, datetime
 
                 section_items.append(rich_item)
 
